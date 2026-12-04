@@ -1,0 +1,42 @@
+# Replace example.com with your actual domain.
+# Caddy fetches Let's Encrypt certs automatically on first boot.
+{$DOMAIN:example.com} {
+  encode zstd gzip
+
+  # Mini App — pre-built static files served by Caddy
+  handle_path /app/* {
+    root * /srv/webapp
+    try_files {path} /index.html
+    file_server
+  }
+
+  # Admin
+  handle_path /admin/* {
+    root * /srv/admin
+    try_files {path} /index.html
+    file_server
+  }
+
+  # API. /internal/* is service-to-service (bot -> api) and must never be
+  # reachable from the internet, even though it also checks a shared secret.
+  handle /api/internal/* {
+    respond 404
+  }
+  handle_path /api/* {
+    reverse_proxy api:3001
+  }
+
+  # Bot webhook — ONLY this path is exposed (Telegram posts updates here,
+  # authenticated by the secret_token header). The bot's /internal/* routes
+  # stay on the Docker network.
+  handle /tg/webhook {
+    rewrite * /webhook
+    reverse_proxy bot:3002
+  }
+  handle /tg/* {
+    respond 404
+  }
+
+  # Healthz
+  respond /healthz 200
+}

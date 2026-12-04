@@ -1,0 +1,14 @@
+node_modules
+dist
+.turbo
+.next
+.env
+.env.*
+!.env.example
+*.log
+coverage
+.DS_Store
+pgdata
+redisdata
+caddy_data
+caddy_config

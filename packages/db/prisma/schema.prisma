@@ -1,0 +1,360 @@
+// INTER Bot — core schema.
+// Entities match TZ §7 ("Техническая основа") 1-to-1:
+// user, placement, invitation, task_version, completion,
+// balance_op, gift_instance, request, round, moderator_action.
+//
+// Non-negotiables enforced here (not just at API):
+// - idempotency keys on operations that must not double-fire
+// - unique constraints that guarantee "one bonus per user per rule"
+// - version_id on completions so edits don't rewrite history
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["relationJoins"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── People ──────────────────────────────────────────────────────────────────
+
+enum UserRole {
+  user
+  moderator
+  owner
+}
+
+model User {
+  id               String    @id @default(cuid())
+  telegramId       BigInt    @unique // stable Telegram user id — PK everywhere in Telegram API
+  username         String?   // may change, keep for display only
+  firstName        String?
+  languageCode     String?
+  role             UserRole  @default(user)
+
+  // balance. integer. never float. updated only via balance.ts helper.
+  balance          Int       @default(0)
+
+  // first-visit source: which ad placement brought them in. Never overwritten.
+  sourcePlacementId String?
+  sourcePlacement   Placement? @relation("placement_arrivals", fields: [sourcePlacementId], references: [id])
+
+  // referrer binding, set on first /start with payload. Never overwritten.
+  invitedById       String?
+  invitedBy         User?   @relation("invites", fields: [invitedById], references: [id])
+  invited           User[]  @relation("invites")
+
+  // subscription state cache. Source of truth is Bot API; this is a snapshot.
+  isSubscribed      Boolean @default(false)
+  subscribedCheckedAt DateTime?
+  // was this user already a member of the channel BEFORE their first /start?
+  // critical for the "стоимость нового подписчика" metric in TZ §6.
+  wasPreExistingMember Boolean?
+
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  completions      Completion[]
+  balanceOps       BalanceOp[]
+  requests         Request[]
+  rounds           Round[]
+  moderatorActions ModeratorAction[] @relation("actor")
+  invitationsSent  Invitation[]      @relation("inviter_rel")
+  invitationReceived Invitation?     @relation("invitee_rel")
+  postCodeAttempts PostCodeAttempt[]
+
+  @@index([invitedById])
+  @@index([sourcePlacementId])
+}
+
+// ─── Ad placements ───────────────────────────────────────────────────────────
+
+model Placement {
+  id            String   @id @default(cuid())
+  // deep-link token used in t.me/bot?start=<token>. Opaque. Unique.
+  startToken    String   @unique
+  // human label for admin
+  label         String
+  // which donor channel bought the ad
+  donorChannel  String?
+  cost          Int?     // kopecks or cents, for CPL calc
+  // which campaign this placement runs (gift + conditions)
+  campaignId    String
+  campaign      Campaign @relation(fields: [campaignId], references: [id])
+
+  createdAt     DateTime @default(now())
+  arrivals      User[]   @relation("placement_arrivals")
+}
+
+// ─── Campaigns, gifts, tasks ─────────────────────────────────────────────────
+
+// A campaign ties a gift + conditions + timeframe together. One ad placement
+// points at one campaign. Example: "Мишка за 3 активных друзей".
+enum CampaignKind {
+  direct    // complete tasks → auto-create request
+  shop      // spend points → create request
+}
+
+model Campaign {
+  id           String       @id @default(cuid())
+  title        String
+  kind         CampaignKind
+  description  String?
+  giftId       String
+  gift         GiftInstance @relation(fields: [giftId], references: [id])
+  startsAt     DateTime?
+  endsAt       DateTime?
+  isActive     Boolean      @default(true)
+  // configured tasks required to auto-grant (for `direct` campaigns)
+  tasks        TaskVersion[]
+  placements   Placement[]
+  requests     Request[]
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+}
+
+// Gift SKU / instance. One row = one concrete gift the admin confirmed as
+// deliverable. Collectible NFT gifts have unique `telegramGiftId`.
+enum GiftKind {
+  points        // reward is just points, no physical gift
+  regular_tg    // Telegram regular gift (via Bot API sendGift)
+  collectible   // specific collectible NFT, one-of-a-kind
+}
+
+model GiftInstance {
+  id              String   @id @default(cuid())
+  kind            GiftKind
+  title           String
+  imageUrl        String?
+  // total supply; `remaining` decrements on reservation. Row-locked during ops.
+  total           Int
+  remaining       Int
+  // price in points if shop-type; null if direct campaign
+  priceInPoints   Int?
+  // per-user limit (e.g. 1 Мишка per account)
+  perUserLimit    Int      @default(1)
+  // for collectibles — the actual Telegram gift id / transferable link
+  telegramGiftId  String?
+  campaigns       Campaign[]
+  requests        Request[]
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+// Task definitions are versioned. Editing rules creates a new version;
+// completions that were granted under the old version keep that reference.
+enum TaskKind {
+  subscribe_channel
+  invite_active_friend  // counter task; thresholds configured in `config`
+  enter_post_code
+  answer_post_question
+  returning_after_days
+  high_rating_friends   // optional NFT acc
+}
+
+//
+// `taskKey` is the stable identity of a logical task across versions;
+// `version` increments on every rule edit (old row gets isActive=false).
+// "Once per user per task" is enforced on Completion(userId, taskKey), so
+// editing rules can NOT be used to re-earn a bonus under the new version.
+model TaskVersion {
+  id         String    @id @default(cuid())
+  taskKey    String
+  version    Int       @default(1)
+  kind       TaskKind
+  // JSON config: thresholds, codes, question, answers, ttl, limits.
+  config     Json
+  campaignId String?
+  campaign   Campaign? @relation(fields: [campaignId], references: [id])
+  isActive   Boolean   @default(true)
+  // bonus awarded when this specific task version is completed
+  rewardPoints Int     @default(0)
+  // human label
+  label      String
+  createdAt  DateTime  @default(now())
+  completions Completion[]
+  postCodeAttempts PostCodeAttempt[]
+
+  @@unique([taskKey, version])
+  @@index([kind, isActive])
+}
+
+// A proof that user X completed task-version Y.
+// Unique (userId, taskKey) — one completion per user per LOGICAL task, whatever
+// version granted it. Invite 1st / 2nd / 3rd friend are three separate tasks
+// (three taskKeys), each unique per user.
+model Completion {
+  id             String      @id @default(cuid())
+  userId         String
+  user           User        @relation(fields: [userId], references: [id])
+  taskVersionId  String
+  taskVersion    TaskVersion @relation(fields: [taskVersionId], references: [id])
+  // denormalised TaskVersion.taskKey, so the DB can enforce once-per-task
+  taskKey        String
+  // idempotency key passed in by the issuing endpoint (e.g. "subscribe:tg-123")
+  idempotencyKey String      @unique
+  grantedAt      DateTime    @default(now())
+  // snapshot of ruleset at grant time — defensive copy
+  ruleSnapshot   Json
+
+  @@unique([userId, taskKey])
+  @@index([userId])
+}
+
+// ─── Referrals (friends) ─────────────────────────────────────────────────────
+
+enum InvitationStatus {
+  joined      // tapped /start with the referrer's link
+  subscribed  // passed channel subscription check
+  activated   // opened the starter case — counts as "активный друг"
+}
+
+model Invitation {
+  id            String           @id @default(cuid())
+  inviterId     String
+  inviter       User             @relation("inviter_rel", fields: [inviterId], references: [id])
+  inviteeId     String           @unique // one invitee → one inviter, enforced
+  invitee       User             @relation("invitee_rel", fields: [inviteeId], references: [id])
+  status        InvitationStatus @default(joined)
+  joinedAt      DateTime         @default(now())
+  subscribedAt  DateTime?
+  activatedAt   DateTime?
+
+  @@index([inviterId, status])
+}
+
+// ─── Points ledger ───────────────────────────────────────────────────────────
+
+enum BalanceOpReason {
+  starter_case
+  task_bonus
+  referral_milestone
+  shop_purchase
+  shop_refund
+  admin_correction
+  game_bet
+  game_payout
+}
+
+// Every change to User.balance writes one row here. No deletes.
+// idempotencyKey + reason uniquely identify the semantic event.
+model BalanceOp {
+  id             String           @id @default(cuid())
+  userId         String
+  user           User             @relation(fields: [userId], references: [id])
+  delta          Int              // signed. negative = spend.
+  balanceAfter   Int              // snapshot for easy debugging
+  reason         BalanceOpReason
+  // idempotency key (globally unique). Attempted re-insert returns original.
+  idempotencyKey String           @unique
+  // free-form context: taskVersionId, requestId, roundId, moderatorActionId
+  context        Json
+  createdAt      DateTime         @default(now())
+
+  @@index([userId, createdAt])
+}
+
+// ─── Gift requests queue ─────────────────────────────────────────────────────
+
+enum RequestStatus {
+  pending      // автоматически создано; «на проверке»
+  approved
+  delivering   // отправка инициирована, ждём подтверждения
+  delivered
+  rejected
+  stuck        // «проверяем отправку» — факт отправки неизвестен
+}
+
+model Request {
+  id             String        @id @default(cuid())
+  userId         String
+  user           User          @relation(fields: [userId], references: [id])
+  campaignId     String
+  campaign       Campaign      @relation(fields: [campaignId], references: [id])
+  giftId         String
+  gift           GiftInstance  @relation(fields: [giftId], references: [id])
+  status         RequestStatus @default(pending)
+
+  // idempotency: `request:<userId>:<campaignId>` — one request per user per
+  // campaign, enforced by this unique index (see createGiftRequestTx).
+  idempotencyKey String        @unique
+  // basis: snapshot of what qualified the user (friend ids, completion ids)
+  basis          Json
+
+  // handling
+  assignedModeratorId String?
+  decidedAt      DateTime?
+  rejectionReason String?
+  deliveryProof  String?       // tx hash / receipt / message id
+
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@index([status, createdAt])
+  @@index([userId])
+}
+
+// ─── Games (phase 2) ─────────────────────────────────────────────────────────
+
+enum RoundMode {
+  wheel
+  mines
+  upgrade
+  arena
+}
+
+model Round {
+  id             String    @id @default(cuid())
+  userId         String
+  user           User      @relation(fields: [userId], references: [id])
+  mode           RoundMode
+  // deterministic: outcome is drawn server-side and persisted BEFORE anim.
+  // If the client reconnects mid-animation, it replays the same outcome.
+  seed           String
+  betPoints      Int
+  outcomeJson    Json      // mode-specific
+  payoutPoints   Int       @default(0)
+  // idempotency
+  idempotencyKey String    @unique
+  createdAt      DateTime  @default(now())
+
+  @@index([userId, createdAt])
+}
+
+// ─── Admin audit ─────────────────────────────────────────────────────────────
+
+model ModeratorAction {
+  id         String   @id @default(cuid())
+  actorId    String
+  actor      User     @relation("actor", fields: [actorId], references: [id])
+  // what was touched
+  targetKind String   // "request" | "campaign" | "task_version" | "balance" | ...
+  targetId   String
+  action     String   // "approve" | "reject" | "edit" | "balance_correction" | ...
+  before     Json
+  after      Json
+  reason     String?
+  createdAt  DateTime @default(now())
+
+  @@index([targetKind, targetId])
+  @@index([actorId, createdAt])
+}
+
+// ─── Post codes (anti-bruteforce bucket) ─────────────────────────────────────
+
+model PostCodeAttempt {
+  id             String   @id @default(cuid())
+  userId         String
+  user           User        @relation(fields: [userId], references: [id])
+  taskVersionId  String
+  taskVersion    TaskVersion @relation(fields: [taskVersionId], references: [id])
+  // tracked here as well as in Redis — Redis for rate-limit, this for forensics
+  attemptedCode  String
+  success        Boolean
+  createdAt      DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([taskVersionId, createdAt])
+}

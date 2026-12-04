@@ -1,0 +1,44 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: inter
+          POSTGRES_PASSWORD: inter
+          POSTGRES_DB: inter_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U inter"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://inter:inter@localhost:5432/inter_test?schema=public
+      BOT_TOKEN: 123:test
+      BOT_WEBHOOK_SECRET: testsecret
+      WEBAPP_URL: http://localhost:5173
+      TG_CHANNEL_ID: "-1001234567890"
+      INTERNAL_SECRET: test-internal-secret
+      API_INTERNAL_URL: http://localhost:3001
+      BOT_INTERNAL_URL: http://localhost:3002
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with: { version: 9 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: 'pnpm' }
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter db generate
+      - run: pnpm --filter db migrate:deploy
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
