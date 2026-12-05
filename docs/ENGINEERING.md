@@ -1,6 +1,6 @@
 # Engineering rules
 
-Telegram bot + Mini App for @HouseIntera subscribers. Gift distribution via
+Telegram bot + Mini App for a Telegram channel's subscribers. Gift distribution via
 subscription checks, referrals, free starter case, points economy, admin
 moderation queue. Full product spec in `docs/TZ.md`.
 

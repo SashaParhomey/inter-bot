@@ -1,4 +1,4 @@
-// INTER Bot — core schema.
+// Referral & Rewards Bot — core schema.
 // Entities match TZ §7 ("Техническая основа") 1-to-1:
 // user, placement, invitation, task_version, completion,
 // balance_op, gift_instance, request, round, moderator_action.

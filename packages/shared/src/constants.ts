@@ -1,6 +1,6 @@
 /**
  * Test values. Real numbers approved by owner before paid campaign start
- * (see TZ §1 — "Боевые значения утверждает Кирилл до закупа").
+ * (see TZ §1 — "Боевые значения утверждает владелец до закупа").
  */
 export const POINTS = {
   STARTER_CASE_MIN: 10,

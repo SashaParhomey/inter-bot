@@ -1,6 +1,6 @@
-# INTER Bot
+# Referral & Rewards Bot
 
-Telegram bot + Mini App for @HouseIntera subscribers. See `docs/TZ.md` for
+Telegram bot + Mini App for a Telegram channel's subscribers. See `docs/TZ.md` for
 the full product spec, and `docs/ENGINEERING.md` for the engineering non-negotiables.
 
 ## Stack
@@ -86,8 +86,8 @@ one of:
 ```bash
 # On the VPS (one-time)
 apt install docker.io docker-compose-plugin -y
-git clone <this-repo> /opt/inter-bot
-cd /opt/inter-bot
+git clone <this-repo> /opt/rewards-bot
+cd /opt/rewards-bot
 cp .env.example .env    # fill real values
 export DOMAIN=your-domain.tld
 docker compose -f docker-compose.prod.yml up -d --build
@@ -123,7 +123,7 @@ lint + typecheck + tests on every PR. Add a `deploy.yml` with SSH +
 ## Repo map
 
 ```
-inter-bot/
+rewards-bot/
 ├── apps/
 │   ├── bot/              grammY — Telegram command handlers + webhook
 │   ├── api/              Fastify — business logic, DB access
